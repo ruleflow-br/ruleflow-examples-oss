@@ -1,0 +1,472 @@
+{
+  "model_version": "0.1.0",
+  "schemas": [
+    {
+      "id": "customer",
+      "name": "Onboarding customer",
+      "fields": [
+        {
+          "name": "country",
+          "type": {
+            "kind": "string"
+          },
+          "required": true
+        },
+        {
+          "name": "document_valid",
+          "type": {
+            "kind": "boolean"
+          },
+          "required": true
+        },
+        {
+          "name": "sanctions_hits",
+          "type": {
+            "kind": "integer"
+          },
+          "required": true
+        },
+        {
+          "name": "is_pep",
+          "type": {
+            "kind": "boolean"
+          },
+          "required": true
+        }
+      ]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "kyc_screening",
+      "name": "KYC screening",
+      "inputs": [
+        {
+          "name": "sanctions_hits",
+          "type": {
+            "kind": "integer"
+          },
+          "required": true
+        },
+        {
+          "name": "country",
+          "type": {
+            "kind": "string"
+          },
+          "required": true
+        },
+        {
+          "name": "document_valid",
+          "type": {
+            "kind": "boolean"
+          },
+          "required": true
+        }
+      ],
+      "outputs": [
+        {
+          "name": "risk_rating",
+          "type": {
+            "kind": "string"
+          }
+        }
+      ],
+      "nodes": [
+        {
+          "type": "decision_table",
+          "id": "screen",
+          "hit_policy": "first",
+          "inputs": [
+            {
+              "expr": "sanctions_hits"
+            },
+            {
+              "expr": "country"
+            },
+            {
+              "expr": "document_valid"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "risk_rating"
+            }
+          ],
+          "rules": [
+            {
+              "id": "sanctioned",
+              "when": [
+                ">= 1",
+                "-",
+                "-"
+              ],
+              "then": [
+                {
+                  "value": "HIGH"
+                }
+              ]
+            },
+            {
+              "id": "low_risk_geo",
+              "when": [
+                "0",
+                "in [\"US\", \"GB\", \"DE\", \"FR\"]",
+                "true"
+              ],
+              "then": [
+                {
+                  "value": "LOW"
+                }
+              ]
+            },
+            {
+              "id": "verified_other",
+              "when": [
+                "0",
+                "-",
+                "true"
+              ],
+              "then": [
+                {
+                  "value": "MEDIUM"
+                }
+              ]
+            },
+            {
+              "id": "unverified",
+              "when": [
+                "-",
+                "-",
+                "-"
+              ],
+              "then": [
+                {
+                  "value": "HIGH"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "output",
+          "id": "out",
+          "bindings": [
+            {
+              "output": "risk_rating",
+              "value": {
+                "expr": "risk_rating"
+              }
+            }
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "name": "clean applicant in a low-risk country is low risk",
+          "given": {
+            "sanctions_hits": 0,
+            "country": "US",
+            "document_valid": true
+          },
+          "expect": {
+            "risk_rating": "LOW"
+          }
+        },
+        {
+          "name": "verified applicant elsewhere is medium risk",
+          "given": {
+            "sanctions_hits": 0,
+            "country": "BR",
+            "document_valid": true
+          },
+          "expect": {
+            "risk_rating": "MEDIUM"
+          }
+        },
+        {
+          "name": "any sanctions hit is high risk",
+          "given": {
+            "sanctions_hits": 2,
+            "country": "US",
+            "document_valid": true
+          },
+          "expect": {
+            "risk_rating": "HIGH"
+          }
+        },
+        {
+          "name": "an unverified document is high risk",
+          "given": {
+            "sanctions_hits": 0,
+            "country": "US",
+            "document_valid": false
+          },
+          "expect": {
+            "risk_rating": "HIGH"
+          }
+        }
+      ]
+    },
+    {
+      "id": "kyc_outcome",
+      "name": "KYC outcome",
+      "_comment": "Runtime contract: this decision runs downstream of 'kyc_screening' in the kyc_onboarding workflow (decision_task step id 'screen'), so the engine hands it the WHOLE workflow state as input context, with kyc_screening's output namespaced at decisions.screen.* (RFC 0005 result-merge). risk_rating is not a top-level field at runtime; the validator reserves 'decisions'/'tasks' as merge-namespace keys (RESERVED_NAMESPACE) so it cannot be declared as a formal input here either — it's aliased directly out of the implicit context by the first node below. is_pep still arrives top-level from the execution input.",
+      "inputs": [
+        {
+          "name": "is_pep",
+          "type": {
+            "kind": "boolean"
+          },
+          "required": true
+        }
+      ],
+      "outputs": [
+        {
+          "name": "outcome",
+          "type": {
+            "kind": "string"
+          }
+        },
+        {
+          "name": "requires_edd",
+          "type": {
+            "kind": "boolean"
+          }
+        }
+      ],
+      "nodes": [
+        {
+          "type": "expression",
+          "id": "alias_risk_rating",
+          "_comment": "Alias the upstream decision's namespaced output (decisions.screen.risk_rating) to the local 'risk_rating' name used below.",
+          "expr": "decisions.screen.risk_rating",
+          "output": "risk_rating"
+        },
+        {
+          "type": "switch",
+          "id": "decide",
+          "output": "outcome",
+          "cases": [
+            {
+              "when": "risk_rating = \"LOW\"",
+              "then": {
+                "value": "APPROVE"
+              }
+            },
+            {
+              "when": "risk_rating = \"MEDIUM\"",
+              "then": {
+                "value": "REVIEW"
+              }
+            }
+          ],
+          "default": {
+            "value": "REJECT"
+          }
+        },
+        {
+          "type": "expression",
+          "id": "edd",
+          "output": "requires_edd",
+          "expr": "is_pep or risk_rating = \"HIGH\""
+        },
+        {
+          "type": "output",
+          "id": "out",
+          "bindings": [
+            {
+              "output": "outcome",
+              "value": {
+                "expr": "outcome"
+              }
+            },
+            {
+              "output": "requires_edd",
+              "value": {
+                "expr": "requires_edd"
+              }
+            }
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "name": "low risk is approved with no enhanced diligence",
+          "given": {
+            "decisions": {
+              "screen": {
+                "risk_rating": "LOW"
+              }
+            },
+            "is_pep": false
+          },
+          "expect": {
+            "outcome": "APPROVE",
+            "requires_edd": false
+          }
+        },
+        {
+          "name": "medium risk goes to review",
+          "given": {
+            "decisions": {
+              "screen": {
+                "risk_rating": "MEDIUM"
+              }
+            },
+            "is_pep": false
+          },
+          "expect": {
+            "outcome": "REVIEW",
+            "requires_edd": false
+          }
+        },
+        {
+          "name": "high risk is rejected and needs enhanced diligence",
+          "given": {
+            "decisions": {
+              "screen": {
+                "risk_rating": "HIGH"
+              }
+            },
+            "is_pep": false
+          },
+          "expect": {
+            "outcome": "REJECT",
+            "requires_edd": true
+          }
+        },
+        {
+          "name": "a politically exposed person always needs enhanced diligence",
+          "given": {
+            "decisions": {
+              "screen": {
+                "risk_rating": "LOW"
+              }
+            },
+            "is_pep": true
+          },
+          "expect": {
+            "outcome": "APPROVE",
+            "requires_edd": true
+          }
+        }
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "id": "kyc_onboarding",
+      "name": "KYC onboarding",
+      "start": "screen",
+      "steps": [
+        {
+          "type": "decision_task",
+          "id": "screen",
+          "decision": "kyc_screening",
+          "next": "decide"
+        },
+        {
+          "type": "decision_task",
+          "id": "decide",
+          "decision": "kyc_outcome",
+          "next": "route"
+        },
+        {
+          "type": "gateway",
+          "id": "route",
+          "_comment": "variable is a dotted path into the whole workflow state: decision_task 'decide' namespaces its output at decisions.decide.* (RFC 0005 result-merge), compiled literally to $.decisions.decide.outcome.",
+          "branches": [
+            {
+              "variable": "decisions.decide.outcome",
+              "op": "eq",
+              "value": "APPROVE",
+              "next": "provision"
+            },
+            {
+              "variable": "decisions.decide.outcome",
+              "op": "eq",
+              "value": "REVIEW",
+              "next": "edd_review"
+            }
+          ],
+          "default": "reject"
+        },
+        {
+          "type": "human_task",
+          "id": "edd_review",
+          "assignee": "compliance",
+          "next": "provision"
+        },
+        {
+          "type": "parallel",
+          "id": "provision",
+          "branches": [
+            {
+              "start": "open_account",
+              "steps": [
+                {
+                  "type": "service_task",
+                  "id": "open_account",
+                  "action": "open-account"
+                }
+              ]
+            },
+            {
+              "start": "store_record",
+              "steps": [
+                {
+                  "type": "service_task",
+                  "id": "store_record",
+                  "action": "store-kyc-record"
+                }
+              ]
+            }
+          ],
+          "next": "welcome",
+          "_comment": "Engine >= v0.10.0 namespaces the Parallel result under $.tasks.provision (branch array), preserving state — downstream tasks like 'welcome' work."
+        },
+        {
+          "type": "service_task",
+          "id": "welcome",
+          "action": "send-welcome-email",
+          "next": "cooldown"
+        },
+        {
+          "type": "wait",
+          "id": "cooldown",
+          "seconds": 86400,
+          "next": "done"
+        },
+        {
+          "type": "end",
+          "id": "done"
+        },
+        {
+          "type": "end",
+          "id": "reject"
+        }
+      ]
+    }
+  ],
+  "test_suites": [
+    {
+      "id": "kyc_screening_suite",
+      "decision": "kyc_screening",
+      "cases": [
+        {
+          "name": "sanctioned applicant is high risk",
+          "given": {
+            "sanctions_hits": 1,
+            "country": "US",
+            "document_valid": true
+          },
+          "expect": {
+            "risk_rating": "HIGH"
+          }
+        }
+      ]
+    }
+  ],
+  "environments": [],
+  "releases": []
+}

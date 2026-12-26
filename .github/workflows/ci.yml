@@ -1,0 +1,37 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Verify synthetic models with public engine v0.12.0
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: examples
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ruleflow-br/ruleflow-engine-oss
+          ref: 32c895a5262683e879afc965c57cf3bc5097f544
+          path: engine
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build local engine
+        working-directory: engine
+        run: cargo build --locked -p ruleflow-server
+      - name: Verify both projects locally
+        shell: bash
+        run: |
+          set -euo pipefail
+          RULEFLOW_ENGINE_ADDR=127.0.0.1:8090 engine/target/debug/ruleflow-server > /tmp/ruleflow-examples-server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 --max-time 3 http://127.0.0.1:8090/healthz
+          export RULEFLOW_ENGINE_URL=http://127.0.0.1:8090
+          bash examples/scripts/verify.sh examples/loan-approval/project.json
+          bash examples/scripts/verify.sh examples/kyc-onboarding/project.json

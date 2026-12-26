@@ -1,0 +1,193 @@
+{
+  "model_version": "0.1.0",
+  "schemas": [
+    {
+      "id": "applicant",
+      "name": "Loan applicant",
+      "fields": [
+        { "name": "credit_score", "type": { "kind": "integer" }, "required": true },
+        { "name": "annual_income", "type": { "kind": "number" }, "required": true },
+        { "name": "debt_to_income", "type": { "kind": "number" }, "required": true },
+        { "name": "requested_amount", "type": { "kind": "number" }, "required": true }
+      ]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "loan_risk",
+      "name": "Loan risk tiering",
+      "inputs": [
+        { "name": "credit_score", "type": { "kind": "integer" }, "required": true },
+        { "name": "debt_to_income", "type": { "kind": "number" }, "required": true }
+      ],
+      "outputs": [{ "name": "risk_tier", "type": { "kind": "string" } }],
+      "nodes": [
+        {
+          "type": "decision_table",
+          "id": "risk",
+          "hit_policy": "first",
+          "inputs": [{ "expr": "credit_score" }, { "expr": "debt_to_income" }],
+          "outputs": [{ "name": "risk_tier" }],
+          "rules": [
+            { "id": "prime", "when": ["[750..850]", "<= 0.35"], "then": [{ "value": "LOW" }] },
+            { "id": "near_prime", "when": [">= 680", "<= 0.45"], "then": [{ "value": "MEDIUM" }] },
+            { "id": "subprime", "when": ["-", "-"], "then": [{ "value": "HIGH" }] }
+          ]
+        },
+        {
+          "type": "output",
+          "id": "out",
+          "bindings": [{ "output": "risk_tier", "value": { "expr": "risk_tier" } }]
+        }
+      ],
+      "tests": [
+        {
+          "name": "prime borrower is low risk",
+          "given": { "credit_score": 780, "debt_to_income": 0.2 },
+          "expect": { "risk_tier": "LOW" }
+        },
+        {
+          "name": "solid score but higher leverage is medium",
+          "given": { "credit_score": 710, "debt_to_income": 0.42 },
+          "expect": { "risk_tier": "MEDIUM" }
+        },
+        {
+          "name": "low score falls through to high risk",
+          "given": { "credit_score": 610, "debt_to_income": 0.5 },
+          "expect": { "risk_tier": "HIGH" }
+        }
+      ]
+    },
+    {
+      "id": "loan_pricing",
+      "name": "Loan pricing and approval",
+      "_comment": "Runtime contract: this decision runs downstream of 'loan_risk' in the loan_application workflow (step id 'score'), so the engine hands it the WHOLE workflow state as input context, with loan_risk's output namespaced at decisions.score.* (RFC 0005 result-merge). risk_tier is not a top-level field at runtime; the validator reserves 'decisions'/'tasks' as merge-namespace keys (RESERVED_NAMESPACE) so it cannot be declared as a formal input here either — it's aliased directly out of the implicit context by the first node below.",
+      "inputs": [
+        { "name": "requested_amount", "type": { "kind": "number" }, "required": true },
+        { "name": "annual_income", "type": { "kind": "number" }, "required": true }
+      ],
+      "outputs": [
+        { "name": "approved", "type": { "kind": "boolean" } },
+        { "name": "apr", "type": { "kind": "number" } },
+        { "name": "credit_limit", "type": { "kind": "number" } }
+      ],
+      "nodes": [
+        {
+          "type": "expression",
+          "id": "alias_risk_tier",
+          "_comment": "Alias the upstream decision's namespaced output (decisions.score.risk_tier) to the local 'risk_tier' name used below.",
+          "expr": "decisions.score.risk_tier",
+          "output": "risk_tier"
+        },
+        {
+          "type": "switch",
+          "id": "apr_for_tier",
+          "output": "apr",
+          "cases": [
+            { "when": "risk_tier = \"LOW\"", "then": { "value": 5.9 } },
+            { "when": "risk_tier = \"MEDIUM\"", "then": { "value": 9.9 } }
+          ],
+          "default": { "value": 15.9 }
+        },
+        {
+          "type": "expression",
+          "id": "credit_limit",
+          "output": "credit_limit",
+          "expr": "if(risk_tier = \"LOW\" or risk_tier = \"MEDIUM\", annual_income * 0.5, 0)"
+        },
+        {
+          "type": "expression",
+          "id": "approve",
+          "output": "approved",
+          "expr": "(risk_tier = \"LOW\" or risk_tier = \"MEDIUM\") and requested_amount <= credit_limit"
+        },
+        {
+          "type": "output",
+          "id": "out",
+          "bindings": [
+            { "output": "approved", "value": { "expr": "approved" } },
+            { "output": "apr", "value": { "expr": "apr" } },
+            { "output": "credit_limit", "value": { "expr": "credit_limit" } }
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "name": "low risk within limit is approved at the best rate",
+          "given": { "decisions": { "score": { "risk_tier": "LOW" } }, "requested_amount": 10000, "annual_income": 80000 },
+          "expect": { "approved": true, "apr": 5.9, "credit_limit": 40000 }
+        },
+        {
+          "name": "medium risk within limit is approved",
+          "given": { "decisions": { "score": { "risk_tier": "MEDIUM" } }, "requested_amount": 30000, "annual_income": 80000 },
+          "expect": { "approved": true, "apr": 9.9, "credit_limit": 40000 }
+        },
+        {
+          "name": "high risk is rejected at the highest rate",
+          "given": { "decisions": { "score": { "risk_tier": "HIGH" } }, "requested_amount": 10000, "annual_income": 80000 },
+          "expect": { "approved": false, "apr": 15.9, "credit_limit": 0 }
+        },
+        {
+          "name": "over-borrowing above the limit is rejected",
+          "given": { "decisions": { "score": { "risk_tier": "LOW" } }, "requested_amount": 50000, "annual_income": 80000 },
+          "expect": { "approved": false, "apr": 5.9, "credit_limit": 40000 }
+        }
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "id": "loan_application",
+      "name": "Loan application",
+      "start": "score",
+      "steps": [
+        { "type": "decision_task", "id": "score", "decision": "loan_risk", "next": "price" },
+        { "type": "decision_task", "id": "price", "decision": "loan_pricing", "next": "gate" },
+        {
+          "type": "gateway",
+          "id": "gate",
+          "_comment": "variable is a dotted path into the whole workflow state: decision_task 'price' namespaces its output at decisions.price.* (RFC 0005 result-merge), compiled literally to $.decisions.price.approved.",
+          "branches": [{ "variable": "decisions.price.approved", "op": "eq", "value": true, "next": "review" }],
+          "default": "reject"
+        },
+        { "type": "human_task", "id": "review", "assignee": "underwriter", "next": "disburse" },
+        {
+          "type": "service_task",
+          "id": "disburse",
+          "action": "disburse-funds",
+          "next": "done",
+          "retry": [{ "errors": ["States.TaskFailed"], "max_attempts": 3, "interval_seconds": 5, "backoff_rate": 2.0 }],
+          "catch": [{ "errors": ["States.ALL"], "next": "reject" }]
+        },
+        { "type": "end", "id": "done" },
+        { "type": "end", "id": "reject" }
+      ]
+    }
+  ],
+  "test_suites": [
+    {
+      "id": "loan_risk_suite",
+      "decision": "loan_risk",
+      "cases": [
+        {
+          "name": "prime borrower is low risk",
+          "given": { "credit_score": 780, "debt_to_income": 0.2 },
+          "expect": { "risk_tier": "LOW" }
+        }
+      ]
+    },
+    {
+      "id": "loan_pricing_suite",
+      "decision": "loan_pricing",
+      "cases": [
+        {
+          "name": "high risk is rejected",
+          "given": { "decisions": { "score": { "risk_tier": "HIGH" } }, "requested_amount": 10000, "annual_income": 80000 },
+          "expect": { "approved": false, "apr": 15.9, "credit_limit": 0 }
+        }
+      ]
+    }
+  ],
+  "environments": [],
+  "releases": []
+}
